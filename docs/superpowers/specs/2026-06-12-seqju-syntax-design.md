@@ -399,6 +399,60 @@ Julia's `iterate` with an explicit option type rather than a bare
   sum type instead of `Option{Tuple{V,S}}`. Relevant given the `Array`/`List`
   split and FixedSizeArrays (in-place views over storage). Deferred.
 
+### 15. Binding introduction (`:=`) vs assignment (`=`)
+
+To catch the Julia gripe where a typo'd assignment silently creates a new
+variable — and to dissolve soft/hard scope ambiguity — introduction and
+assignment are distinct:
+
+- **`:=` introduces** a new binding in the enclosing real scope.
+- **`=` assigns** an existing binding (found by lexical lookup outward). Assigning
+  a name that is not bound is a **runtime error** — so `xx = 2` (typo for `x`) is
+  caught. Augmented assignment (`+=`, …) is `=`-style (requires an existing
+  binding).
+
+  The unbound-assignment check is a **runtime** error (not compile-time) on
+  purpose: at global/REPL scope, whether a name is bound is a runtime property
+  (defined earlier in the session, in an included file, or another module), so it
+  cannot be decided statically there. A single runtime rule across global and
+  local scope is what **lets the soft-scope ruleset be removed entirely** without
+  compile-time global-binding analysis. (The compiler may still report provable
+  local cases earlier as a convenience, but the defined semantics is a runtime
+  error.)
+
+This makes scope explicit and **removes the soft-scope ruleset**: `:=` always
+binds *here* (shadowing any outer name); `=` always targets an existing binding.
+
+**Scoping rules (all checked at compile time, post-macro-expansion):**
+
+- **`if` is non-scoping** — bindings introduced in a branch live in the enclosing
+  scope, not a per-branch scope.
+- A `:=` binding is **usable only on paths where it is definitely assigned**;
+  using a possibly-unbound name is a **compile error**.
+- A binding is usable **after** a conditional iff a **complete `if`/`elseif`/`else`
+  chain assigns it in every branch** (nested complete chains compose). Within the
+  same branch after its `:=`, the binding is usable — so single-branch temps work:
+
+  ```
+  if c
+      tmp := expensive()   # usable within this branch (definitely assigned here)
+      use(tmp)
+  end
+  # tmp NOT usable here — not definitely assigned on the !c path
+  ```
+
+- Re-`:=` of a name already definitely-assigned on the same path → compile error.
+- **Loop body is a scope** — `:=` inside a loop is fresh each iteration; accumulate
+  with `:=` before the loop and `=` inside.
+
+**`local` and `global` keywords both removed.** `local` is redundant (`:=` is the
+local-introduction form), and `global` is unnecessary: `=` reaches a module global
+by ordinary lexical lookup outward (erroring at runtime if unbound), so writing a
+global from inside a function needs no marker.
+
+Lexing: `:=` is a distinct token; no collision with `:` (ranges/symbols) or `::`
+(annotations). (Python's walrus precedent.)
+
 ## Punted
 
 - **Set / Dict literals (`{}`).** `{}` stays unassigned/reserved; `Set`/`Dict` are
@@ -409,6 +463,9 @@ Julia's `iterate` with an explicit option type rather than a bare
 
 ## Open items (not yet decided)
 
+- **Structured control flow / remove `goto`.** Drop `@goto`/`@label`, enforcing
+  structured control flow. Pairs with adding **labeled `break`/`continue`** to
+  recover the legitimate `goto` use cases so nothing expressive is lost.
 - **Unicode operator aliases** policy (e.g. whether `∈` aliases `in`).
 - **Quoting / interpolation syntax** (`$(…)` etc.) — needed by `match` literal
   patterns (item 12); tied to the deferred macro/`JuliaLowering` decisions.
