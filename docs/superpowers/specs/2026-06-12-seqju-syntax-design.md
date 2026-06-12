@@ -112,9 +112,15 @@ the dense math object and the growable list.)
 
 ### 3. Juxtaposition multiplication
 
-Kept (`2x` ≡ `2*x`, `2π`, `3im`), **except a juxtaposed product may not be the
-*divisor* without parentheses** — the only case where "juxtaposition binds
-tighter" disagrees with left-to-right reading.
+Kept for a numeric literal immediately followed by an **identifier** (`2x` ≡
+`2*x`, `2π`, `3im`), **except a juxtaposed product may not be the *divisor*
+without parentheses** — the only case where "juxtaposition binds tighter"
+disagrees with left-to-right reading.
+
+A numeric literal immediately followed by `(` is **not** juxtaposition — `2(x+1)`
+is a **call** of `2`, which is an error (statically detectable: the callee is a
+literal number). This keeps `expr(...)` *uniformly* a call and removes the
+"is `a(b)` a call or a multiply?" ambiguity. Write `2*(x+1)`.
 
 - `1/2x` → **error** (juxtaposition immediately after `/`). Write `1/(2x)` or
   `(1/2)x`.

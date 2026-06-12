@@ -1,0 +1,10 @@
+name = "SeqJuSyntax"
+uuid = "5e91ce3b-0000-4a2c-9d1f-5e91ce3b0001"
+authors = ["Oscar Smith <oscar.smith@juliahub.com> and contributors"]
+version = "0.1.0-DEV"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
