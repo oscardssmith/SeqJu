@@ -55,8 +55,12 @@ mutable struct ParseState
     toks::Vector{PToken}
     str::String
     pos::Int
+    paren_depth::Int   # >0 inside (), [], {} — newlines don't terminate there
 end
-ParseState(str::AbstractString) = ParseState(_significant_tokens(str), String(str), 1)
+ParseState(str::AbstractString) = ParseState(_significant_tokens(str), String(str), 1, 0)
+
+toktext(ps::ParseState, t::PToken) =
+    t.last_byte < t.first_byte ? "" : String(SubString(ps.str, t.first_byte, t.last_byte))
 
 cur(ps::ParseState) = ps.toks[ps.pos]
 curkind(ps::ParseState) = ps.toks[ps.pos].kind
@@ -95,6 +99,7 @@ function _infix_prec(k::Kind)
     k == K"->"                      && return Prec(14, true)   # function literal
     is_prec_comparison(k) || k in KSet"isa in" && return Prec(20, false)
     k == K":"                       && return Prec(26, false)
+    k == K"::"                      && return Prec(50, false)   # type annotation
     k in KSet"+ -"                  && return Prec(30, false)
     (k in KSet"* / // %" || k == Kind("\\")) && return Prec(40, false)
     k == K"^"                       && return Prec(60, true)
@@ -114,6 +119,8 @@ parsestmt(str::AbstractString) = parse_expr(ParseState(str), 0)
 function parse_expr(ps::ParseState, min_bp::Int)
     lhs = parse_unary(ps)
     while true
+        # A newline at the top level (outside brackets) terminates the statement.
+        ps.paren_depth == 0 && cur(ps).newline_before && break
         k = curkind(ps)
         p = _infix_prec(k)
         p.bp == 0 && break
@@ -151,6 +158,11 @@ function parse_unary(ps::ParseState)
         advance!(ps)
         operand = parse_unary(ps)
         return node(k, operand)
+    elseif k == K"::"
+        # prefix type annotation, e.g. a `::T` match pattern
+        advance!(ps)
+        operand = parse_postfix(ps)
+        return node(K"::", operand)
     end
     return parse_postfix(ps)
 end
@@ -197,26 +209,26 @@ function _starts_juxtaposition(x::SyntaxNode, ps::ParseState)
 end
 
 function parse_call(ps::ParseState, callee::SyntaxNode)
-    advance!(ps)                           # (
+    advance!(ps); ps.paren_depth += 1      # (
     args = SyntaxNode[callee]
     _parse_comma_list!(ps, args, K")")
-    advance!(ps)                           # )
+    ps.paren_depth -= 1; advance!(ps)      # )
     return node(K"call", args)
 end
 
 function parse_ref(ps::ParseState, obj::SyntaxNode)
-    advance!(ps)                           # [
+    advance!(ps); ps.paren_depth += 1      # [
     elts = SyntaxNode[obj]
     _parse_comma_list!(ps, elts, K"]")
-    advance!(ps)                           # ]
+    ps.paren_depth -= 1; advance!(ps)      # ]
     return node(K"ref", elts)
 end
 
 function parse_curly(ps::ParseState, obj::SyntaxNode)
-    advance!(ps)                           # {
+    advance!(ps); ps.paren_depth += 1      # {
     elts = SyntaxNode[obj]
     _parse_comma_list!(ps, elts, K"}")
-    advance!(ps)                           # }
+    ps.paren_depth -= 1; advance!(ps)      # }
     return node(K"curly", elts)
 end
 
@@ -236,10 +248,14 @@ end
 
 function parse_primary(ps::ParseState)
     k = curkind(ps)
-    if k in KSet"Integer Float Float32 String Char true false Identifier"
+    if k == K"Identifier" && toktext(ps, cur(ps)) == "match" && _match_heads_expr(ps)
+        return parse_match(ps)
+    elseif k in KSet"Integer Float Float32 String Char true false Identifier"
         return leaf!(ps)
     elseif k == K"("
         return parse_paren(ps)
+    elseif k == K"["
+        return parse_array(ps)
     elseif k == K"begin"
         return parse_block(ps)
     else
@@ -251,9 +267,9 @@ end
 
 # `( … )` — grouping (unwraps), tuple (with commas), or empty tuple.
 function parse_paren(ps::ParseState)
-    advance!(ps)                           # (
+    advance!(ps); ps.paren_depth += 1      # (
     if curkind(ps) == K")"
-        t = advance!(ps)
+        ps.paren_depth -= 1; advance!(ps)
         return node(K"tuple", SyntaxNode[])
     end
     first = parse_expr(ps, 0)
@@ -264,12 +280,106 @@ function parse_paren(ps::ParseState)
             curkind(ps) == K")" && break   # trailing comma
             push!(elts, parse_expr(ps, 0))
         end
-        advance!(ps)                       # )
+        ps.paren_depth -= 1; advance!(ps)  # )
         return node(K"tuple", elts)
     else
-        advance!(ps)                       # )  — grouping, unwrap
+        ps.paren_depth -= 1; advance!(ps)  # )  — grouping, unwrap
         return first
     end
+end
+
+# `[ … ]` array literal. Elements separated by `,` (level 0) and runs of `;`
+# (level = run length). A single separator level is 1-D (vect); mixing levels
+# is N-D (ncat of rows). See syntax spec item 2.
+function parse_array(ps::ParseState)
+    advance!(ps); ps.paren_depth += 1      # [
+    items = SyntaxNode[]
+    seps = Int[]                           # separator level between items[i], items[i+1]
+    if curkind(ps) != K"]"
+        push!(items, parse_expr(ps, 0))
+        while true
+            k = curkind(ps)
+            if k == K","
+                advance!(ps); lvl = 0
+            elseif k == K";"
+                lvl = 0
+                while curkind(ps) == K";"; advance!(ps); lvl += 1; end
+            else
+                break
+            end
+            curkind(ps) == K"]" && break   # trailing separator
+            push!(seps, lvl)
+            push!(items, parse_expr(ps, 0))
+        end
+    end
+    ps.paren_depth -= 1
+    curkind(ps) == K"]" && advance!(ps)
+    return _build_array(items, seps)
+end
+
+function _build_array(items::Vector{SyntaxNode}, seps::Vector{Int})
+    length(items) <= 1 && return node(K"vect", items)
+    length(unique(seps)) <= 1 && return node(K"vect", items)   # one level -> 1-D
+    return _ncat(items, seps)
+end
+
+function _ncat(items::Vector{SyntaxNode}, seps::Vector{Int})
+    maxlvl = maximum(seps)
+    rows = SyntaxNode[]
+    for (gi, gs) in _split_groups(items, seps, maxlvl)
+        push!(rows, _row(gi, gs))
+    end
+    return node(K"ncat", rows)
+end
+
+function _row(items::Vector{SyntaxNode}, seps::Vector{Int})
+    length(items) == 1 && return items[1]
+    length(unique(seps)) <= 1 && return node(K"row", items)
+    return _ncat(items, seps)              # nested higher dimensions
+end
+
+# Split items into groups at separators of level `lvl`; each group carries its
+# own lower-level separators.
+function _split_groups(items::Vector{SyntaxNode}, seps::Vector{Int}, lvl::Int)
+    groups = Tuple{Vector{SyntaxNode},Vector{Int}}[]
+    cur_items = SyntaxNode[items[1]]
+    cur_seps = Int[]
+    for i in 1:length(seps)
+        if seps[i] == lvl
+            push!(groups, (cur_items, cur_seps))
+            cur_items = SyntaxNode[items[i+1]]
+            cur_seps = Int[]
+        else
+            push!(cur_seps, seps[i])
+            push!(cur_items, items[i+1])
+        end
+    end
+    push!(groups, (cur_items, cur_seps))
+    return groups
+end
+
+# `match` is contextual: it heads a match-expression only when followed by
+# whitespace and a token that begins an expression (PR JuliaLang/julia#60344).
+function _match_heads_expr(ps::ParseState)
+    nk = nextkind(ps)
+    ps.pos < length(ps.toks) || return false
+    ps.toks[ps.pos + 1].space_before || return false
+    return nk in KSet"Integer Float Float32 String Char true false Identifier ( ["
+end
+
+# `match value` <newline> (pattern -> result)... `end`
+function parse_match(ps::ParseState)
+    advance!(ps)                           # match
+    value = parse_expr(ps, 0)              # scrutinee (newline-terminated)
+    arms = SyntaxNode[value]
+    while curkind(ps) ∉ KSet"end EndMarker"
+        pat = parse_expr(ps, 15)           # binds tighter than -> (14): stops at ->
+        curkind(ps) == K"->" && advance!(ps)
+        res = parse_expr(ps, 0)
+        push!(arms, node(K"arm", pat, res))
+    end
+    curkind(ps) == K"end" && advance!(ps)
+    return node(K"match", arms)
 end
 
 # `begin … end` block.

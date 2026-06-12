@@ -72,4 +72,36 @@ sx(str) = sexpr(parsestmt(str), str)
         @test sx("begin a end") == "(block a)"
         @test sx("begin x = 1; x + 1 end") == "(block (= x 1) (+ x 1))"
     end
+
+    @testset "type annotations (::)" begin
+        @test sx("x::Int") == "(:: x Int)"
+        @test sx("f(x::Int)") == "(call f (:: x Int))"
+        @test sx("a + b::Int") == "(+ a (:: b Int))"          # :: binds tighter than +
+        @test sx("x::Array{Int}") == "(:: x (curly Array Int))"
+        # return-type annotation folds into the function signature
+        @test sx("(a, b)::Float64 -> a + b") ==
+            "(function (:: (tuple a b) Float64) (+ a b))"
+        @test sx("add(a::Int, b)::Float64 -> a + b") ==
+            "(function (:: (call add (:: a Int) b) Float64) (+ a b))"
+    end
+
+    @testset "array literals" begin
+        @test sx("[1, 2, 3]") == "(vect 1 2 3)"
+        @test sx("[]") == "(vect)"
+        @test sx("[1; 2; 3]") == "(vect 1 2 3)"               # single level -> 1-D
+        @test sx("[1, 2; 3, 4]") == "(ncat (row 1 2) (row 3 4))"
+        @test sx("[a]") == "(vect a)"
+        # `[` after a value is indexing (ref), not an array literal
+        @test sx("A[1, 2]") == "(ref A 1 2)"
+    end
+
+    @testset "match (item 12)" begin
+        @test sx("match x\n ::Float64 -> 20\n _ -> 8\nend") ==
+            "(match x (arm (:: Float64) 20) (arm _ 8))"
+        @test sx("match v\n y::String -> sizeof(y)\nend") ==
+            "(match v (arm (:: y String) (call sizeof y)))"
+        # `match` is contextual: an identifier when not heading an expression
+        @test sx("match = 5") == "(= match 5)"
+        @test sx("match(x)") == "(call match x)"
+    end
 end
