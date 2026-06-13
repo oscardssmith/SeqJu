@@ -459,24 +459,20 @@ global from inside a function needs no marker.
 Lexing: `:=` is a distinct token; no collision with `:` (ranges/symbols) or `::`
 (annotations). (Python's walrus precedent.)
 
-### 16. Module imports (`import` removed)
+### 16. Module system (`import` removed; `using` redesigned; file = module)
 
-Julia exposes **two** name-bringing constructs — `using` (pull a module's
-exported names into scope) and `import` (bring names in for explicit
-qualification / method extension). seqju keeps **only `using`** and **removes
-`import`** — two overlapping mechanisms is exactly the kind of pre-package-manager
-cruft goal #1 targets, and the `using`-vs-`import` distinction is a recurring
-source of confusion (which form do I need to *extend* a method vs *call* it?).
+The module system — name flow between modules, cross-module method extension,
+source-file composition, and REPL behavior — is large enough to live in its own
+document: **`2026-06-12-seqju-module-system-design.md`**.
 
-- **`using Mod`** brings `Mod`'s public names into scope (unchanged).
-- **Method extension** and **qualified access** use ordinary **qualified names**
-  (`Mod.f(x) -> …` to add a method to `Mod.f`; `Mod.x` to reference a name),
-  which already work without `import` — so nothing expressive is lost.
-
-> **TBD:** the precise surface for selective import (Julia's
-> `using Mod: a, b` / `import Mod: a`), whether `using Mod: a` is retained as the
-> one selective form, and how this interacts with the name-mangling /
-> separate-namespace scheme (Context). Tracked as an open detail.
+In brief: `import` is removed (one construct, `using`, with a soft `export`
+gate); cross-module method extension requires **qualifying the definition**
+(`Mod.f(x) -> …`), and silently shadowing an imported name is a loud error;
+wildcard-import conflicts are reported lazily on unqualified use; and **`include`
+is removed** in favor of **file = module** with declared submodules (`module
+foo`) and an explicit flat-module opt-in (`part foo`). seqju takes the Racket
+branch of the Lisp module heritage rather than Julia's inherited Common Lisp
+package model. See that document for the full design and open items.
 
 ## Punted
 
