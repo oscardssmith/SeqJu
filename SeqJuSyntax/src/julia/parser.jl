@@ -3147,14 +3147,17 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
     else
         # Deal with all other cases of tuple or block syntax via the generic
         # parse_brackets
-        initial_semi = peek(ps) == K";"
         opts = parse_brackets(ps, K")") do had_commas, had_splat, num_semis, num_subexprs
-            is_tuple = had_commas || (had_splat && num_semis >= 1) ||
-                       (initial_semi && (num_semis == 1 || num_subexprs > 0)) ||
+            # seqju: parens are never a block (syntax spec item 0) — `begin … end`
+            # is the sole block form. `;` inside parens marks a named section
+            # (item 5), so any parens containing a comma or a `;` is a tuple;
+            # bare parens are grouping. This removes the `(a; b)`-block /
+            # `(; a)`-named-tuple ambiguity entirely.
+            is_tuple = had_commas || num_semis >= 1 ||
                        (peek(ps, 2) == K"->" && (peek_behind(ps).kind != K"where" && !has_unary_prefix))
             return (needs_parameters=is_tuple,
                     is_tuple=is_tuple,
-                    is_block=num_semis > 0)
+                    is_block=false)
         end::NamedTuple{(:needs_parameters, :is_tuple, :is_block, :delim_flags), Tuple{Bool, Bool, Bool, RawFlags}}
         if opts.is_tuple
             # Tuple syntax with commas
@@ -3162,24 +3165,13 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
             # (x,y)       ==>  (tuple-p x y)
             # (x=1, y=2)  ==>  (tuple-p (= x 1) (= y 2))
             #
-            # Named tuple with initial semicolon
+            # `;` marks a named section (never a block):
             # (;)         ==>  (tuple-p (parameters))
             # (; a=1)     ==>  (tuple-p (parameters (= a 1)))
-            #
-            # Extra credit: nested parameters and frankentuples
-            # (x...;)         ==> (tuple-p (... x) (parameters))
-            # (x...; y)       ==> (tuple-p (... x) (parameters y))
-            # (; a=1; b=2)    ==> (tuple-p (parameters (= a 1)) (parameters (= b 2)))
-            # (a; b; c,d)     ==> (tuple-p a (parameters b) (parameters c d))
+            # (x; y)      ==>  (tuple-p x (parameters y))      # i.e. (x, y=y)
+            # (a; b; c,d) ==>  (tuple-p a (parameters b) (parameters c d))
             # (a=1, b=2; c=3) ==> (tuple-p (= a 1) (= b 2) (parameters (= c 3)))
             emit(ps, mark, K"tuple", PARENS_FLAG|opts.delim_flags)
-        elseif opts.is_block
-            # Blocks
-            # (;;)        ==>  (block-p)
-            # (a=1;)      ==>  (block-p (= a 1))
-            # (a;b;;c)    ==>  (block-p a b c)
-            # (a=1; b=2)  ==>  (block-p (= a 1) (= b 2))
-            emit(ps, mark, K"block", PARENS_FLAG)
         else
             # Parentheses used for grouping
             # (a * b)     ==>  (parens (call-i * a b))

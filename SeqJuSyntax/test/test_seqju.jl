@@ -123,6 +123,17 @@ sx(str) = string(parsestmt(SyntaxNode, str))
         @test sx("continue loop") == "(continue loop)"
     end
 
+    @testset "item 0: `begin…end` is the sole block; parens are not blocks" begin
+        @test sx("begin a; b end") == "(block a b)"
+        # parens are grouping/tuple only; `;` marks a named section, never a block
+        @test sx("(a)") == "a"
+        @test sx("(a * b)") == "(call-i a * b)"
+        @test sx("(a; b)") == "(tuple-p a (parameters b))"
+        @test sx("(x; y = 1)") == "(tuple-p x (parameters (= y 1)))"
+        @test sx("(a, b; c = 1)") == "(tuple-p a b (parameters (= c 1)))"
+        @test sx("(; a, b)") == "(tuple-p (parameters a b))"
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
     end
