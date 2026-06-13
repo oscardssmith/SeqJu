@@ -105,6 +105,24 @@ sx(str) = string(parsestmt(SyntaxNode, str))
         perr("f(x) where {T} = 1")     # assignment trap: where-LHS not assignable
     end
 
+    @testset "item 6: dropped keywords + labeled break/continue" begin
+        perr(s) = (@test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, s))
+        # long-form `function … end` and `do` blocks are removed; the words are
+        # now ordinary identifiers, so these no longer parse as definitions.
+        perr("function f() end")
+        perr("f(x) do y; y end")
+        @test sx("function = 1") == "(= function 1)"
+        @test sx("do = 1") == "(= do 1)"
+        # the unified `->` definition form is unaffected
+        @test sx("f(x) -> x") == "(function (call f x) x)"
+        # `macro` keeps its definition form (deferred to macro2 work)
+        @test sx("macro m(x) x end") == "(macro (call m x) (block x))"
+        # labeled break/continue are always available (un-gated 1.14 feature)
+        @test sx("break") == "(break)"
+        @test sx("break outer") == "(break outer)"
+        @test sx("continue loop") == "(continue loop)"
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
     end

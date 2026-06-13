@@ -1702,10 +1702,9 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             bump_disallowed_space(ps)
             bump(ps, TRIVIA_FLAG)
             opts = parse_call_arglist(ps, K")")
-            if peek(ps) == K"do"
-                # f(x) do y body end  ==>  (call f x (do (tuple y) (block body)))
-                parse_do(ps)
-            end
+            # seqju: `do` blocks are removed (syntax spec item 10); `do` is no
+            # longer a keyword, so a trailing `do` is just an ordinary identifier
+            # and never a trailing closure here.
             emit(ps, mark, is_macrocall ? K"macrocall" : K"call",
                  # TODO: Add PARENS_FLAG to all calls which use them?
                  (is_macrocall ? PARENS_FLAG : EMPTY_FLAGS)|opts.delim_flags)
@@ -1989,7 +1988,9 @@ end
 function parse_resword(ps::ParseState)
     bump_trivia(ps, skip_newlines=true)
     word = peek(ps)
-    v_1_14_break_cont_ret = ps.stream.version >= (1,14)
+    # seqju: labeled `break`/`continue` (and labeled `return`) are always
+    # available (syntax spec item 6), not gated on a Julia version.
+    v_1_14_break_cont_ret = true
     if v_1_14_break_cont_ret && (word == K"break" || word == K"continue" || word == K"return")
         # "Non-delimited" reserved words don't have an `end` delimiter and
         # should preserve end_symbol and range_colon_enabled.
@@ -2077,24 +2078,21 @@ function parse_resword(ps::ParseState)
             # const x .= 1  ==>  (error (const (.= x 1)))
             emit(ps, mark, K"error", error="expected assignment after `const`")
         end
-    elseif word in KSet"function macro"
+    elseif word == K"macro"
+        # seqju: the long-form `function … end` is removed (the unified `->` is
+        # the sole function-definition form, syntax spec item 1); `function` is
+        # no longer a keyword. `macro` keeps the keyword definition form for now
+        # (macro surface syntax is deferred to the macro2 work).
         bump(ps, TRIVIA_FLAG)
         bump_trivia(ps)
-        has_body = parse_function_signature(ps, word == K"function")
+        has_body = parse_function_signature(ps, false)
         if has_body
-            # The function body
-            # function f() \n a \n b end  ==> (function (call f) (block a b))
-            # function f() end            ==> (function (call f) (block))
+            # macro f() \n a \n b end  ==> (macro (call f) (block a b))
             parse_block(ps)
             bump_closing_token(ps, K"end")
             emit(ps, mark, word)
         else
-            # Function/macro definition with no methods
-            # function f end       ==> (function f)
-            # (function f \n end)  ==> (parens (function f))
-            # function f \n\n end  ==> (function f)
-            # function $f end      ==> (function ($ f))
-            # macro f end          ==> (macro f)
+            # macro f end  ==> (macro f)
             bump(ps, TRIVIA_FLAG, skip_newlines=true)
             emit(ps, mark, word)
         end
@@ -2259,8 +2257,6 @@ function parse_resword(ps::ParseState)
         emit(ps, mark, word)
     elseif word in KSet"import using"
         parse_imports(ps)
-    elseif word == K"do"
-        bump(ps, TRIVIA_FLAG, error="invalid `do` syntax")
     else
         internal_error("unhandled reserved word ", string(word))
     end
@@ -2579,28 +2575,6 @@ function parse_catch(ps::ParseState)
     end
     parse_block(ps)
     emit(ps, mark, K"catch")
-end
-
-# flisp: parse-do
-function parse_do(ps::ParseState)
-    mark = position(ps)
-    bump(ps, TRIVIA_FLAG) # do
-    ps = normal_context(ps)
-    m = position(ps)
-    if peek(ps) in KSet"NewlineWs ;"
-        # f() do\nend        ==>  (call f (do (tuple) (block)))
-        # f() do ; body end  ==>  (call f (do (tuple) (block body)))
-        # this trivia needs to go into the tuple due to the way position()
-        # works.
-        bump(ps, TRIVIA_FLAG)
-    else
-        # f() do x, y\n body end  ==>  (call f (do (tuple x y) (block body)))
-        parse_comma_separated(ps, parse_range)
-    end
-    emit(ps, m, K"tuple")
-    parse_block(ps)
-    bump_closing_token(ps, K"end")
-    emit(ps, mark, K"do")
 end
 
 function _is_valid_macro_name(peektok)
