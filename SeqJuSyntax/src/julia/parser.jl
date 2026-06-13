@@ -1158,31 +1158,58 @@ function parse_unary_subtype(ps::ParseState)
 end
 
 # flisp: parse-where-chain
+# seqju `where` is regularized (syntax spec item 4): braces are mandatory
+# (`where {T}`, never `where T`), exactly one clause per definition (no
+# `… where {T} where {S}` stacking), and the brace contents are a plain
+# comma-separated type-variable list with no whitespace significance. The
+# assignment-ambiguity parse trap (cf. Julia commit d569d072) is forbidden by
+# the `=` lvalue check — a `where`-wrapped left-hand side is not assignable.
 function parse_where_chain(ps0::ParseState, mark)
     ps = ParseState(ps0, where_enabled=false)
+    n_clauses = 0
     while peek(ps) == K"where"
+        n_clauses += 1
         bump(ps, TRIVIA_FLAG) # where
         bump_trivia(ps)
-        k = peek(ps)
-        if k == K"{"
-            # x where \n {T}  ==>  (where x (braces T))
+        bracemark = position(ps)
+        if peek(ps) == K"{"
+            # x where {T}    ==>  (where x (braces T))
             # x where {T,S}  ==>  (where x (braces T S))
-            # Also various nonsensical forms permitted
-            # x where {T S}  ==>  (where x (bracescat (row T S)))
-            # x where {y for y in ys}  ==>  (where x (braces (generator y (iteration (in y ys)))))
-            m = position(ps)
-            bump(ps, TRIVIA_FLAG)
-            ckind, cflags, dim = parse_cat(ps, K"}", ps.end_symbol)
-            emit_braces(ps, m, ckind, cflags, dim)
-            emit(ps, mark, K"where")
+            # x where {T<:S} ==>  (where x (braces (<: T S)))
+            bump(ps, TRIVIA_FLAG) # {
+            parse_where_var_list(ps, bracemark)
         else
-            # x where T     ==>  (where x T)
-            # x where \n T  ==>  (where x T)
-            # x where T<:S  ==>  (where x (<: T S))
+            # seqju: braces are mandatory. Recover by parsing the bound as if
+            # braced so the tree still carries it.
+            emit_diagnostic(ps, error="`where` requires braces: write `where {T}`")
             parse_comparison(ps)
-            emit(ps, mark, K"where")
+            emit(ps, bracemark, K"braces")
+        end
+        if n_clauses > 1
+            # seqju: no stacking — exactly one `where {…}` clause.
+            emit_diagnostic(ps, mark,
+                error="`where` clauses cannot be stacked; combine them into a single `where {…}`")
+        end
+        emit(ps, mark, K"where")
+    end
+end
+
+# Parse the comma-separated type-variable list inside `where {…}`. The opening
+# `{` has been consumed. Whitespace is insignificant and `;` is not allowed.
+function parse_where_var_list(ps::ParseState, mark)
+    while peek(ps) != K"}" && peek(ps) != K"EndMarker"
+        parse_comparison(ps)
+        if peek(ps) == K","
+            bump(ps, TRIVIA_FLAG)
+        elseif peek(ps) == K"}"
+            break
+        else
+            emit_diagnostic(ps, error="expected `,` or `}` in `where {…}`")
+            break
         end
     end
+    bump_closing_token(ps, K"}")
+    emit(ps, mark, K"braces")
 end
 
 # flisp: parse-where
@@ -1193,6 +1220,17 @@ function parse_where(ps::ParseState, down)
     down(ps)
     if ps.where_enabled && peek(ps) == K"where"
         parse_where_chain(ps, mark)
+        if peek(ps) == K"->"
+            # seqju: a where-constrained signature followed by `->` is a unified
+            # function definition (syntax spec items 1 + 4), e.g.
+            # `setindex!(A::Vector{T}, x::T, i) where {T} -> ...`. The `->` morph
+            # in parse_decl_with_initial_ex runs before `where` is consumed, so
+            # the where-form is completed here.
+            # f(x) where {T} -> b  ==>  (function (where (call f x) (braces T)) b)
+            bump(ps, TRIVIA_FLAG)
+            parse_eq_star(ps)
+            emit(ps, mark, K"function")
+        end
     end
 end
 
@@ -1692,8 +1730,11 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             # a [i]  ==>  (ref a (error-t) i)
             bump_disallowed_space(ps)
             bump(ps, TRIVIA_FLAG)
+            # seqju: indexing uses the same comma-separated, whitespace-insensitive
+            # grammar as array literals (`A[1 2]` is invalid). The result is
+            # remapped to `ref` below.
             ckind, cflags, dim = parse_cat(ParseState(ps, end_symbol=true),
-                                      K"]", ps.end_symbol)
+                                      K"]", ps.end_symbol, true)
             if is_macrocall
                 # @S[a,b]  ==>  (macrocall (macro_name S) (vect a b))
                 # @S[a b]  ==>  (macrocall (macro_name S) (hcat a b))

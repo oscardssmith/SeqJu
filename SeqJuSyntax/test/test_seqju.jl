@@ -82,6 +82,21 @@ sx(str) = string(parsestmt(SyntaxNode, str))
             "(typed_comprehension Float64 (generator x (iteration (in x xs))))"
     end
 
+    @testset "item 4: `where` regularization" begin
+        # Braces mandatory, comma-separated type-variable list, no whitespace.
+        @test sx("x where {T}") == "(where x (braces T))"
+        @test sx("x where {T, S}") == "(where x (braces T S))"
+        @test sx("x where {T <: Real}") == "(where x (braces (<: T Real)))"
+        # where-constrained unified function definition (items 1 + 4)
+        @test sx("f(x) where {T} -> x") ==
+            "(function (where (call f x) (braces T)) x)"
+        perr(s) = (@test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, s))
+        perr("x where T")              # braces mandatory
+        perr("x where {T} where {S}")  # no stacking
+        perr("x where {T S}")          # whitespace insignificant: needs `,`
+        perr("f(x) where {T} = 1")     # assignment trap: where-LHS not assignable
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
     end
