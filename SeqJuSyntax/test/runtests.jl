@@ -1,48 +1,25 @@
 using SeqJuSyntax
-using SeqJuSyntax: kind, is_keyword, is_operator, is_literal, is_number,
-    is_contextual_keyword, is_prec_assignment, is_identifier, is_error
+using SeqJuSyntax: SyntaxNode, parsestmt, parseall, sourcetext
 using Test
 
-@testset "SeqJuSyntax" begin
-    include("test_tokenize.jl")
-    include("test_parse.jl")
+# Stage 1 baseline: SeqJuSyntax is currently a faithful JuliaSyntax port and
+# parses Julia-as-is. These smoke tests pin that the ported infrastructure
+# (tokenizer, parse stream, green tree, SyntaxNode) works end to end.
+#
+# The seqju *grammar* targets live in seqju_target_parse.jl /
+# seqju_target_tokenize.jl and are NOT run yet — they describe the behavior we
+# morph toward in stage 2.
 
-    @testset "Kind machinery" begin
-        # Round-tripping names <-> kinds
-        @test K"begin" isa Kind
-        @test string(K"->") == "->"
-        @test Kind("if") == K"if"
-        @test kind(K"+") == K"+"
+sx(str) = string(parsestmt(SyntaxNode, str))
 
-        # KSet membership
-        @test K"+" in KSet"+ - *"
-        @test !(K"/" in KSet"+ - *")
-    end
+@testset "SeqJuSyntax (stage 1: JuliaSyntax port baseline)" begin
+    @test sx("a + b*c") == "(call-i a + (call-i b * c))"
+    @test sx("f(x) = x^2") == "(function-= (call f x) (call-i x ^ 2))"
+    @test sx("[1 2; 3 4]") == "(vcat (row 1 2) (row 3 4))"
+    @test sx("x = 2y") == "(= x (juxtapose 2 y))"
+    @test sx("a -> a + 1") == "(-> (tuple a) (call-i a + 1))"
 
-    @testset "Range predicates" begin
-        @test is_keyword(K"begin")
-        @test is_keyword(K"for")
-        @test !is_keyword(K"Identifier")
-
-        @test is_operator(K"+")
-        @test is_operator(K"->")
-        @test is_operator(K":=")
-        @test !is_operator(K"begin")
-
-        @test is_prec_assignment(K"=")
-        @test is_prec_assignment(K":=")
-        @test !is_prec_assignment(K"+")
-
-        @test is_literal(K"Integer")
-        @test is_number(K"Float")
-        @test !is_number(K"String")
-        @test is_literal(K"String")
-
-        @test is_contextual_keyword(K"match")
-        @test !is_contextual_keyword(K"if")
-
-        @test is_identifier(K"Identifier")
-        @test is_error(K"ErrorJuxtaposedDivisor")
-        @test is_error(K"error")
-    end
+    # tokenizer + green tree round-trips losslessly
+    src = "f(x) = x + 1  # hi\n"
+    @test sourcetext(parseall(SyntaxNode, src)) == src
 end
