@@ -340,6 +340,30 @@ function was_eventually_call(ps::ParseState)
 end
 
 
+# seqju: positive check that the just-parsed expression is a valid assignment
+# target (lvalue). seqju checks this at parse time (syntax spec item 1) rather
+# than deferring to lowering as Julia does — the seqju lvalue set is small
+# enough to recognize syntactically, and fail-loud is a design goal. Valid
+# lvalues: identifiers (`x`), property access (`a.b`), indexing (`a[i]`),
+# typed bindings (`x::T`), tuple destructuring (`(a, b)`), and any of these
+# wrapped in grouping parens. Everything else — calls (`f(x)`, `a + b`),
+# literals (`1`), etc. — is not assignable.
+function is_assignable_lhs(ps::ParseState, p=peek_behind_pos(ps))
+    stream = ps.stream
+    while true
+        b = peek_behind(stream, p)
+        k = b.kind
+        if k in KSet"Identifier . ref tuple"
+            return true
+        elseif k == K"parens" || (k == K"::" && has_flags(b.flags, INFIX_FLAG))
+            # peel grouping parens / the value side of a typed binding `x::T`
+            p = first_child_position(ps, p)
+        else
+            return false
+        end
+    end
+end
+
 #-------------------------------------------------------------------------------
 # Parser
 #
@@ -611,10 +635,16 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
         parse_assignment(ps, down)
         emit(ps, mark, isdot ? K"dotcall" : K"call", INFIX_FLAG)
     else
-        # f() = 1  ==>  (function-= (call f) 1)
-        # f() .= 1 ==>  (.= (call f) 1)
-        # a .= b   ==>  (.= a b)
-        is_short_form_func = k == K"=" && !isdot && was_eventually_call(ps)
+        # seqju: `=` is assignment-only (syntax spec item 1). The short
+        # function-definition form is removed and `->` is the sole
+        # function-definition operator. The assignment target must be a valid
+        # lvalue, checked here at parse time — fail loud rather than silently
+        # creating a method (`f(x) = 1`) or accepting an unassignable target
+        # (`a + b = 3`, `1 = 2`). Broadcast assignment (`.=`) keeps Julia's
+        # rules and is not checked here.
+        # f(x) = 1  ==>  error      x = 1   ==>  (= x 1)
+        # a + b = 3 ==>  error      a.b = 1 ==>  (= (. a b) 1)
+        bad_lhs = !isdot && (k == K"=" || is_compound_assignment) && !is_assignable_lhs(ps)
         if is_compound_assignment
             # x += y   ==>  (op= x + y)
             # x .+= y  ==>  (.op= x + y)
@@ -626,12 +656,12 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
             bump_dotted(ps, isdot, t, TRIVIA_FLAG)
         end
         bump_trivia(ps)
-        # Syntax Edition TODO: We'd like to call `down` here when
-        # is_short_form_func is true, to prevent `f() = 1 = 2` from parsing.
         parse_assignment(ps, down)
-        emit(ps, mark,
-             is_short_form_func ? K"function" : (isdot ? dotted(k) : k),
-             is_short_form_func ? SHORT_FORM_FUNCTION_FLAG : flags(t))
+        emit(ps, mark, isdot ? dotted(k) : k, flags(t))
+        if bad_lhs
+            emit_diagnostic(ps, mark,
+                error="invalid assignment target; the left-hand side is not assignable (use `->` to define a function)")
+        end
     end
 end
 
@@ -1961,42 +1991,15 @@ function parse_resword(ps::ParseState)
         emit(ps, mark, K"let")
     elseif word == K"if"
         parse_if_elseif(ps)
-    elseif word in KSet"global local"
-        # global x   ==>  (global x)
-        # local x    ==>  (local x)
-        bump(ps, TRIVIA_FLAG)
-        const_mark = nothing
-        if peek(ps) == K"const"
-            const_mark = position(ps)
-            bump(ps, TRIVIA_FLAG)
-        end
-        had_assignment = parse_global_local_const_vars(ps)
-        if !isnothing(const_mark)
-            # global const x = 1  ==>  (global (const (= x 1)))
-            # local const x = 1   ==>  (local (const (= x 1)))
-            emit(ps, const_mark, K"const")
-            if !had_assignment
-                # global const x  ==>  (global (error (const x)))
-                emit(ps, mark, K"error", error="expected assignment after `const`")
-            end
-        end
-        emit(ps, mark, word)
     elseif word == K"const"
         # const x = 1  ==>  (const (= x 1))
         bump(ps, TRIVIA_FLAG)
-        scope_mark = nothing
-        scope_k = peek(ps)
-        if scope_k in KSet"local global"
-            scope_mark = position(ps)
-            bump(ps, TRIVIA_FLAG)
-        end
         had_assignment = parse_global_local_const_vars(ps)
-        if !isnothing(scope_mark)
-            # const global x = 1  ==>  (const (global (= x 1)))
-            # const local x = 1   ==>  (const (local (= x 1)))
-            emit(ps, scope_mark, scope_k)
-        end
         emit(ps, mark, K"const")
+        if !had_assignment
+            # const x .= 1  ==>  (error (const (.= x 1)))
+            emit(ps, mark, K"error", error="expected assignment after `const`")
+        end
         if !had_assignment
             # const x .= 1  ==>  (error (const (.= x 1)))
             emit(ps, mark, K"error", error="expected assignment after `const`")

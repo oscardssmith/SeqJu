@@ -19,7 +19,43 @@ sx(str) = string(parsestmt(SyntaxNode, str))
             "(function (::-i (call add (::-i a Int) b) Float64) (call-i a + b))"
     end
 
+    @testset "item 1: `=` is assignment-only (no short function form)" begin
+        # `=` never defines a function and its target must be a valid lvalue,
+        # checked at parse time. Valid lvalues parse normally:
+        @test sx("x = 1") == "(= x 1)"
+        @test sx("a.b = 1") == "(= (. a b) 1)"
+        @test sx("a[i] = 1") == "(= (ref a i) 1)"
+        @test sx("(a, b) = c") == "(= (tuple-p a b) c)"
+        @test sx("x::Int = 1") == "(= (::-i x Int) 1)"
+        @test sx("(x) = 1") == "(= x 1)"
+        # Non-lvalue targets are loud parse errors (whole lvalue class, not just
+        # the removed short-function form):
+        perr(s) = (@test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, s))
+        perr("f(x) = x^2")            # call (was the short-func form)
+        perr("f(x) = x + 1  # hi\n")
+        perr("a + b = 3")             # operator call
+        perr("1 = 2")                 # literal
+        perr("(a + b) = 3")           # parenthesized non-lvalue
+        perr("f(x)::T = 1")           # typed call
+        perr("a + b += 1")            # compound assignment, non-lvalue
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
+    end
+
+    @testset "item 15: `local` / `global` removed" begin
+        # Both keywords are removed; `:=` introduces and `=` assigns. They are no
+        # longer reserved — just ordinary identifiers.
+        @test sx("local") == "local"
+        @test sx("local = 1") == "(= local 1)"
+        @test sx("global = 1") == "(= global 1)"
+        # `local x` is now two adjacent identifiers, which is a loud error (the
+        # old `local x = 1` declaration form no longer parses).
+        perr(s) = (@test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, s))
+        perr("local x = 1")
+        perr("global y = 1")
+        # `const` itself is unaffected
+        @test sx("const x = 1") == "(const (= x 1))"
     end
 end
