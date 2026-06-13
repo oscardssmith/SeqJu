@@ -56,6 +56,32 @@ sx(str) = string(parsestmt(SyntaxNode, str))
         @test sx("2\\3x") == "(call-i 2 \\ (juxtapose 3 x))"
     end
 
+    @testset "item 2: array literals (one `array` head, dim-flagged)" begin
+        # Value-position `[...]` builds an array; separators express shape with no
+        # whitespace significance: comma=dim2, `;`=dim1, `;;`=dim3. Each grouping
+        # node carries its dimension in a numeric flag.
+        @test sx("[]") == "(array)"
+        @test sx("[x]") == "(array x)"
+        @test sx("[1, 2, 3]") == "(array-2 1 2 3)"
+        @test sx("[1; 2; 3]") == "(array-1 1 2 3)"
+        @test sx("[1, 2; 3, 4]") == "(array-1 (row-2 1 2) (row-2 3 4))"
+        @test sx("[1, 2 ;; 3, 4]") == "(array-3 (row-2 1 2) (row-2 3 4))"
+        @test sx("[1,2;3,4 ;; 5,6;7,8]") ==
+            "(array-3 (row-1 (row-2 1 2) (row-2 3 4)) (row-1 (row-2 5 6) (row-2 7 8)))"
+        # comprehensions still parse
+        @test sx("[x for x in xs]") == "(comprehension (generator x (iteration (in x xs))))"
+        # whitespace is insignificant: no separator => error
+        @test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, "[1 2]")
+
+        # `expr[...]` is always indexing (`ref`); there is no typed-array syntax.
+        @test sx("A[i]") == "(ref A i)"
+        @test sx("A[1, 2]") == "(ref A 1 2)"
+        @test sx("Float64[1, 2, 3]") == "(ref Float64 1 2 3)"
+        @test sx("Int[]") == "(ref Int)"
+        @test sx("Float64[x for x in xs]") ==
+            "(typed_comprehension Float64 (generator x (iteration (in x xs))))"
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
     end

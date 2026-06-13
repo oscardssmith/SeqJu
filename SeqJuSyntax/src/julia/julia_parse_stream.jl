@@ -125,7 +125,7 @@ function untokenize(head::SyntaxHead; unique=true, include_flag_suff=true)
 
         k = kind(head)
         # Handle numeric flags for nodes that take them
-        if k in KSet"nrow ncat typed_ncat DotsIdentifier"
+        if k in KSet"nrow ncat typed_ncat DotsIdentifier array row"
             n = numeric_flags(head)
             n != 0 && (str = str*"-"*string(n))
         else

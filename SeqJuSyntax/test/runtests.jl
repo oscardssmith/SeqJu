@@ -14,7 +14,6 @@ sx(str) = string(parsestmt(SyntaxNode, str))
 
 @testset "SeqJuSyntax (stage 1: JuliaSyntax port baseline)" begin
     @test sx("a + b*c") == "(call-i a + (call-i b * c))"
-    @test sx("[1 2; 3 4]") == "(vcat (row 1 2) (row 3 4))"
 
     # tokenizer + green tree round-trips losslessly
     src = "g(x) -> x + 1  # hi\n"

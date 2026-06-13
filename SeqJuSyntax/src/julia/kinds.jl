@@ -376,6 +376,13 @@ register_kinds!(SeqJuSyntax, 0, [
         "typed_ncat"
         "row"
         "nrow"
+        # seqju array literals (replace the vect/vcat/hcat/ncat zoo). One `array`
+        # head for every value-position `[...]` literal and one uniform `row`
+        # grouping node; each carries its dimension in a numeric flag (comma=2,
+        # `;`=1, `;;`=3, `;;;`=4, ...). There is no typed-array syntax: `T[...]`
+        # is `ref` (indexing) just like `A[...]`, and typed construction is
+        # `getindex(::Type{T}, xs...)` handled in lowering.
+        "array"
         # splat/slurp
         "..."
         # ../... as a identifier

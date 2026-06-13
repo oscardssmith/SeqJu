@@ -1708,23 +1708,15 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
                 is_macrocall = false
                 macro_atname_range = nothing
             else
-                # a[i]    ==>  (ref a i)
-                # a[i,j]  ==>  (ref a i j)
-                # (a=1)[] ==>  (ref (parens (= a 1)))
-                # a[end]  ==>  (ref a end)
-                # T[x   y]  ==>  (typed_hcat T x y)
-                # T[x ; y]  ==>  (typed_vcat T x y)
-                # T[a b; c d]  ==>  (typed_vcat T (row a b) (row c d))
-                # T[x for x in xs]  ==>  (typed_comprehension T (generator x (iteration (in x xs))))
-                #v1.8: T[a ; b ;; c ; d]  ==>  (typed_ncat-2 T (nrow-1 a b) (nrow-1 c d))
-                outk = ckind == K"vect"          ? K"ref"                  :
-                       ckind == K"hcat"          ? K"typed_hcat"           :
-                       ckind == K"vcat"          ? K"typed_vcat"           :
-                       ckind == K"comprehension" ? K"typed_comprehension"  :
-                       ckind == K"ncat"          ? K"typed_ncat"           :
-                       internal_error("unrecognized kind in parse_cat ", string(ckind))
+                # seqju: `a[...]` is always indexing (`ref`); there is no typed
+                # array syntax (`T[...]` is `ref` too, and typed construction is
+                # `getindex(::Type{T}, xs...)` handled in lowering). Only the
+                # comprehension form maps to a typed comprehension.
+                # a[i]              ==>  (ref a i)
+                # a[i, j]           ==>  (ref a i j)
+                # T[x for x in xs]  ==>  (typed_comprehension T (generator ...))
+                outk = ckind == K"comprehension" ? K"typed_comprehension" : K"ref"
                 emit(ps, mark, outk, cflags | set_numeric_flags(dim))
-                check_ncat_compat(ps, mark, ckind)
             end
         elseif k == K"."
             # Check if this is a dotted operator, not field access
@@ -3172,16 +3164,123 @@ function parse_array_separator(ps, array_order)
     end
 end
 
+# seqju array literals (syntax spec item 2). A value-position `[...]` builds an
+# `Array`; delimiters express shape with no whitespace-significance and no
+# value-dependent concatenation. Separators: `,` = dimension 2 (binds tightest),
+# `;` = dimension 1, `;;` = dimension 3, `;;;` = dimension 4, ... Each grouping
+# node (`array` at top, `row` inside) carries its dimension in a numeric flag,
+# so arbitrary rank needs no per-dimension node kinds. Whitespace is
+# insignificant: `[1 2]` (no separator) is a loud error.
+#
+# `;` count -> dimension: 1 -> 1, n>=2 -> n+1 (comma owns dimension 2).
+seqju_array_dim(n_semis) = n_semis == 1 ? 1 : n_semis + 1
+
+# Parse a separator; return (dimension, binding_power), or (typemin, typemin) to
+# stop. binding_power orders nesting: comma (0) binds tightest, then `;` (-1),
+# `;;` (-2), ... Whitespace/newlines are not separators.
+function parse_array_sep_seqju(ps::ParseState)
+    bump_trivia(ps)
+    k = peek(ps)
+    if k == K","
+        bump(ps, TRIVIA_FLAG)
+        return (2, 0)
+    elseif k == K";"
+        n = 0
+        while peek(ps) == K";"
+            bump(ps, TRIVIA_FLAG)
+            n += 1
+        end
+        bump_trivia(ps)
+        return (seqju_array_dim(n), -n)
+    else
+        return (typemin(Int), typemin(Int))
+    end
+end
+
+# Inner Pratt loop: parse equal/ascending-precedence separator chains, emitting a
+# `row` grouping (dimension in the numeric flag) when descending into a tighter
+# separator. Mirrors the structure of `parse_array_inner`.
+function parse_array_inner_seqju(ps::ParseState, binding_power)
+    mark = NO_POSITION
+    dim = -1
+    bp = binding_power
+    while true
+        if bp < binding_power
+            return (dim, bp)
+        end
+        if is_closing_token(ps, peek(ps))
+            return (typemin(Int), typemin(Int))
+        end
+        if bp == binding_power
+            mark = position(ps)
+            parse_eq_star(ps)
+            (next_dim, next_bp) = parse_array_sep_seqju(ps)
+        else # bp > binding_power: descend into a tighter dimension
+            (next_dim, next_bp) = parse_array_inner_seqju(ps, bp)
+            emit(ps, mark, K"row", set_numeric_flags(dim))
+        end
+        dim, bp = next_dim, next_bp
+    end
+end
+
+# Outer Pratt loop. The first element has already been parsed; `mark` precedes
+# it. Emits `row` groupings and returns the outermost dimension; the caller emits
+# the enclosing `array` node.
+function parse_array_seqju(ps::ParseState, mark, closer)
+    (dim, binding_power) = parse_array_sep_seqju(ps)
+    if binding_power == typemin(Int)
+        # single element, no separator: [x]  ==>  (array x)
+        bump_closing_token(ps, closer)
+        return 0
+    end
+    while true
+        (next_dim, next_bp) = parse_array_inner_seqju(ps, binding_power)
+        if next_bp == typemin(Int)
+            break
+        end
+        emit(ps, mark, K"row", set_numeric_flags(dim))
+        dim = next_dim
+        binding_power = next_bp
+    end
+    bump_closing_token(ps, closer)
+    return dim
+end
+
+# Parse a value-position `[...]` array literal. Returns (kind, flags, dim) like
+# parse_cat; the caller emits the `array`/`comprehension` node.
+function parse_array_literal(ps::ParseState, closer)
+    mark = position(ps)
+    if peek(ps, skip_newlines=true) == closer
+        # []  ==>  (array)
+        bump_closing_token(ps, closer)
+        return (K"array", EMPTY_FLAGS, 0)
+    end
+    parse_eq_star(ps)
+    if peek(ps, skip_newlines=true) == K"for"
+        ckind, cflags = parse_comprehension(ps, mark, closer)
+        return (ckind, cflags, 0)
+    end
+    dim = parse_array_seqju(ps, mark, closer)
+    return (K"array", EMPTY_FLAGS, dim)
+end
+
 # Parse array concatenation/construction/indexing syntax inside of `[]` or `{}`.
 # The opening bracket has been consumed.
 #
+# `is_literal` selects the seqju value-position array-literal grammar (above);
+# otherwise the legacy comma-list/cat grammar is used for indexing (`a[...]`),
+# type application (`T{...}`), and recovery.
+#
 # flisp: parse-cat
-function parse_cat(ps::ParseState, closer, end_is_symbol)
+function parse_cat(ps::ParseState, closer, end_is_symbol, is_literal=false)
     ps = ParseState(ps, range_colon_enabled=true,
-                    space_sensitive=true,
+                    space_sensitive=!is_literal,
                     where_enabled=true,
-                    whitespace_newline=false,
+                    whitespace_newline=is_literal,
                     for_generator=true)
+    if is_literal
+        return parse_array_literal(ps, closer)
+    end
     k = peek(ps, skip_newlines=true)
     mark = position(ps)
     if k == closer
@@ -3829,11 +3928,10 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
         end
     elseif leading_kind == K"(" # parens or tuple
         parse_paren(ps, check_identifiers, has_unary_prefix)
-    elseif leading_kind == K"[" # cat expression
+    elseif leading_kind == K"[" # seqju array literal (value position)
         bump(ps, TRIVIA_FLAG)
-        ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol)
+        ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol, true)
         emit(ps, mark, ckind, cflags | set_numeric_flags(dim))
-        check_ncat_compat(ps, mark, ckind)
     elseif leading_kind == K"{" # cat expression
         bump(ps, TRIVIA_FLAG)
         ckind, cflags, dim = parse_cat(ps, K"}", ps.end_symbol)
