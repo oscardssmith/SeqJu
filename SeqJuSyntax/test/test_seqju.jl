@@ -40,6 +40,22 @@ sx(str) = string(parsestmt(SyntaxNode, str))
         perr("a + b += 1")            # compound assignment, non-lvalue
     end
 
+    @testset "item 3: juxtaposition" begin
+        perr(s) = (@test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, s))
+        # numeric literal + identifier is still juxtaposition multiply
+        @test sx("2x") == "(juxtapose 2 x)"
+        @test sx("2x^2") == "(juxtapose 2 (call-i x ^ 2))"
+        # numeric literal + `(` is a call of a literal number => error
+        perr("2(x+1)")
+        # juxtaposed product as a divisor (without parens) => error
+        perr("1/2x")
+        perr("1//2x")
+        perr("2x\\3")
+        # ok: juxtaposition on the numerator side / left-to-right agrees
+        @test sx("2x/3") == "(call-i (juxtapose 2 x) / 3)"
+        @test sx("2\\3x") == "(call-i 2 \\ (juxtapose 3 x))"
+    end
+
     @testset "item 15: := binding introduction" begin
         @test sx("x := 1") == "(:= x 1)"
     end

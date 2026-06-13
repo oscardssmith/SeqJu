@@ -80,6 +80,20 @@ function peek_behind(ps::ParseState, args...; kws...)
     peek_behind(ps.stream, args...; kws...)
 end
 
+# seqju: compare the source text of the next token to a literal operator string.
+# Most operators (`/`, `\`, `//`, …) share the generic K"Operator" kind, so the
+# juxtaposition divisor rule (syntax spec item 3) must distinguish them by text.
+function peek_op_text_is(ps::ParseState, s::String, n=1)
+    t = peek_full_token(ps, n)
+    r = byte_range(t)
+    buf = ps.stream.textbuf
+    length(r) == sizeof(s) || return false
+    for i in 1:sizeof(s)
+        @inbounds buf[first(r) + i - 1] == codeunit(s, i) || return false
+    end
+    return true
+end
+
 function peek_behind_pos(ps::ParseState, args...; kws...)
     peek_behind_pos(ps.stream, args...; kws...)
 end
@@ -385,9 +399,16 @@ function parse_LtoR(ps::ParseState, down, is_op)
     while true
         isdot, isassign, tk = peek_dotted_op_token(ps)
         (is_op(tk) && !isassign) || break
+        # seqju: `//` divides by its right operand exactly like `/`, so a
+        # juxtaposed divisor is the same error (syntax spec item 3). `1//2x` => error.
+        op_divides_right = !isdot && peek_op_text_is(ps, "//")
         isdot && bump(ps, TRIVIA_FLAG) # TODO: NOTATION_FLAG
         bump(ps, remap_kind=K"Identifier")
         down(ps)
+        if op_divides_right && peek_behind(ps).kind == K"juxtapose"
+            emit_diagnostic(ps, mark,
+                error="a juxtaposed product cannot be a divisor without parentheses; add parentheses (e.g. `1//(2x)`)")
+        end
         emit(ps, mark, isdot ? K"dotcall" : K"call", INFIX_FLAG)
     end
 end
@@ -1047,8 +1068,20 @@ function parse_with_chains(ps::ParseState, down, is_op, chain_ops)
             # [x+y + z]  ==>  (vect (call-i x + y z))
             break
         end
+        # seqju: a juxtaposed product may not be a *divisor* without parens
+        # (syntax spec item 3) — the one case where "juxtaposition binds tighter"
+        # disagrees with left-to-right reading. `\` is left-division, so its
+        # divisor is the left operand; `/` divides by the right operand.
+        # `2x\3` ==> error;  `1/2x` ==> error.  Write `(2x)\3`, `1/(2x)`, etc.
+        left_is_juxtapose = !isdot && peek_behind(ps).kind == K"juxtapose" &&
+            peek_op_text_is(ps, "\\")
+        op_divides_right = !isdot && peek_op_text_is(ps, "/")
         bump_dotted(ps, isdot, t, remap_kind=K"Identifier")
         down(ps)
+        if left_is_juxtapose || (op_divides_right && peek_behind(ps).kind == K"juxtapose")
+            emit_diagnostic(ps, mark,
+                error="a juxtaposed product cannot be a divisor without parentheses; add parentheses (e.g. `1/(2x)`, `(2x)\\3`)")
+        end
         if kind(t) in chain_ops && !isdot
             # a + b + c    ==>  (call-i a + b c)
             # a + b .+ c   ==>  (dotcall-i (call-i a + b) + c)
@@ -1556,11 +1589,12 @@ end
 #
 # flisp: parse-call-chain, parse-call-with-initial-ex
 function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
-    if is_number(peek_behind(ps).kind) && peek(ps) == K"("
-        # juxtaposition with numbers is multiply, not call
-        # 2(x) ==> (* 2 x)
-        return
-    end
+    # seqju: a numeric literal immediately followed by `(` is a *call*, not
+    # juxtaposition (syntax spec item 3) — `expr(...)` is uniformly a call, which
+    # removes the "is `a(b)` a call or a multiply?" ambiguity. A call whose callee
+    # is a literal number is a statically-detectable error; write `2*(x+1)`. We
+    # let it parse as a call below and flag it on the first `(` suffix.
+    callee_is_number_literal = is_number(peek_behind(ps).kind)
     processing_macro_name = is_macrocall
     saw_misplaced_atsym = false
     misplaced_atsym_mark = nothing
@@ -1637,6 +1671,12 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             emit(ps, mark, is_macrocall ? K"macrocall" : K"call",
                  # TODO: Add PARENS_FLAG to all calls which use them?
                  (is_macrocall ? PARENS_FLAG : EMPTY_FLAGS)|opts.delim_flags)
+            if callee_is_number_literal
+                # seqju: `2(x+1)` is a call of a numeric literal — an error.
+                emit_diagnostic(ps, mark,
+                    error="cannot call a numeric literal; write `*` for multiplication (e.g. `2*(x+1)`)")
+                callee_is_number_literal = false
+            end
             if is_macrocall
                 # @x(a, b)   ==>  (macrocall-p (macro_name x) a b)
                 # A.@x(y)    ==>  (macrocall-p (. A (macro_name x)) y)
