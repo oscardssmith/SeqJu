@@ -80,6 +80,14 @@ sx(str) = string(parsestmt(SyntaxNode, str))
         @test sx("Int[]") == "(ref Int)"
         @test sx("Float64[x for x in xs]") ==
             "(typed_comprehension Float64 (generator x (iteration (in x xs))))"
+
+        # brace-cat shares the same whitespace-insensitive grammar (reserved
+        # outside type application; not lowered).
+        @test sx("{a, b}") == "(braces a b)"
+        @test sx("{}") == "(braces)"
+        @test_throws SeqJuSyntax.ParseError parsestmt(SyntaxNode, "{a b}")
+        # type application is a separate path and is unaffected
+        @test sx("Vector{Int}") == "(curly Vector Int)"
     end
 
     @testset "item 4: `where` regularization" begin

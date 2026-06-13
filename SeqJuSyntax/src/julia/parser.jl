@@ -1734,7 +1734,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             # grammar as array literals (`A[1 2]` is invalid). The result is
             # remapped to `ref` below.
             ckind, cflags, dim = parse_cat(ParseState(ps, end_symbol=true),
-                                      K"]", ps.end_symbol, true)
+                                      K"]", ps.end_symbol)
             if is_macrocall
                 # @S[a,b]  ==>  (macrocall (macro_name S) (vect a b))
                 # @S[a b]  ==>  (macrocall (macro_name S) (hcat a b))
@@ -2942,22 +2942,6 @@ end
 # surrounding brackets.
 #
 # flisp: parse-vect
-function parse_vect(ps::ParseState, closer, prefix_trailing_comma)
-    # [x, y]        ==>  (vect x y)
-    # [x, y]        ==>  (vect x y)
-    # [x,y ; z]     ==>  (vect x y (parameters z))
-    # [x=1, y=2]    ==>  (vect (= x 1) (= y 2))
-    # [x=1, ; y=2]  ==>  (vect (= x 1) (parameters (= y 2)))
-    opts = parse_brackets(ps, closer) do _, _, _, num_subexprs
-        return (needs_parameters=true,
-                num_subexprs=num_subexprs)
-    end::NamedTuple{(:needs_parameters, :num_subexprs, :delim_flags), Tuple{Bool, Int, RawFlags}}
-    delim_flags = opts.delim_flags
-    if opts.num_subexprs == 0 && prefix_trailing_comma
-        delim_flags |= TRAILING_COMMA_FLAG
-    end
-    return (K"vect", delim_flags)
-end
 
 # Parse generators
 #
@@ -3027,183 +3011,6 @@ end
 #     (ncat-3 (nrow-2 (nrow-1 x y) (nrow-1 z w)) (nrow-2 (nrow-1 a b) (nrow-1 c d)))
 #
 # flisp: parse-array
-function parse_array(ps::ParseState, mark, closer, end_is_symbol)
-    ps = ParseState(ps, end_symbol=end_is_symbol)
-
-    array_order = Ref(:unknown)
-    # Outer array parsing loop - parse chain of separators with descending
-    # precedence such as
-    #v1.7: [a ; b ;; c ;;; d ;;;; e] ==> (ncat-4 (ncat-3 (ncat-2 (ncat-1 a b) c) d) e)
-    #
-    # Ascending and equal precedence is handled by parse_array_inner.
-    #
-    # This is a variant of a Pratt parser, but we have a separate outer loop
-    # because there's no minimum precedence/binding power - you can always get
-    # a lower binding power by adding more semicolons.
-    #
-    # For an excellent overview of Pratt parsing, see
-    # https://matklad.github.io/2020/04/13/simple-but-powerful-pratt-parsing.html
-    (dim, binding_power) = parse_array_separator(ps, array_order)
-    if binding_power == typemin(Int)
-        # [x@y  ==>  (hcat x (error-t ✘ y))
-        bump_closing_token(ps, closer)
-        return (K"hcat", 0)
-    end
-    while true
-        (next_dim, next_bp) = parse_array_inner(ps, binding_power, array_order)
-        if next_bp == typemin(Int)
-            break
-        end
-        if binding_power == 0
-            emit(ps, mark, K"row")
-        else
-            emit(ps, mark, K"nrow", set_numeric_flags(dim))
-        end
-        dim = next_dim
-        binding_power = next_bp
-    end
-    bump_closing_token(ps, closer)
-    return binding_power == -1 ? (K"vcat", 0) :
-           binding_power ==  0 ? (K"hcat", 0) :
-           (K"ncat", dim)
-end
-
-# Parse equal and ascending precedence chains of array concatenation operators -
-# semicolons, newlines and whitespace. Invariants:
-#
-# * The caller must have already consumed
-#   - The left hand side
-#   - The concatenation operator, providing `binding_power`.
-#   So eg, we're here in the input stream, either at an element or closing token
-#                |
-#          [a ;; b ; c ]
-#          [a ;; ]
-#
-# * The caller must call emit() to delimit the AST node for this binding power.
-#
-function parse_array_inner(ps, binding_power, array_order)
-    mark = NO_POSITION
-    dim = -1
-    bp = binding_power
-    while true
-        if bp < binding_power
-            return (dim, bp)
-        end
-        # Allow trailing separators
-        # [a ;] ==> (vcat a)
-        # [a ; b;;] ==> (ncat-2 (nrow-1 a b))
-        if is_closing_token(ps, peek(ps))
-            return (typemin(Int), typemin(Int))
-        end
-        if bp == binding_power
-            # Parse one expression
-            mark = position(ps)
-            parse_eq_star(ps)
-            (next_dim, next_bp) = parse_array_separator(ps, array_order)
-        else # bp > binding_power
-            # Recurse to parse a separator with greater binding power. Eg:
-            # [a ;; b ; c ]
-            #       |   ^------ the next input is here
-            #       '---------- the mark is here
-            (next_dim, next_bp) = parse_array_inner(ps, bp, array_order)
-            if bp == 0
-                emit(ps, mark, K"row")
-            else
-                emit(ps, mark, K"nrow", set_numeric_flags(dim))
-            end
-        end
-        dim, bp = next_dim, next_bp
-    end
-end
-
-# Parse a separator in an array concatenation
-#
-# Here we return a tuple (dim, binding_power) containing
-# * Dimension on which the next separator acts
-# * Binding power (precedence) of the separator, where whitespace binds
-#   tightest:  ... < `;;;` < `;;` < `;`,`\n` < whitespace. We choose binding
-#   power of 0 for whitespace and negative numbers for other separators.
-#
-function parse_array_separator(ps, array_order)
-    sep_mismatch_err = "cannot mix space and ;; separators in an array expression, except to wrap a line"
-    mark = position(ps)
-    t = peek_token(ps, skip_newlines=true)
-    if kind(t) == K";"
-        # Newlines before semicolons are not significant
-        # [a \n ;]     ==> (vcat a)
-        bump_trivia(ps)
-        n_semis = 1
-        while true
-            bump(ps, TRIVIA_FLAG)
-            t = peek_token(ps)
-            if kind(t) != K";"
-                break
-            end
-            if preceding_whitespace(t)
-                bump_disallowed_space(ps)
-            end
-            n_semis += 1
-        end
-        had_newline = peek(ps) == K"NewlineWs"
-        # Newlines after semicolons are not significant
-        # [a ; \n]     ==> (vcat a)
-        # [a ; \n\n b] ==> (vcat a b)
-        #v1.7: [a ;; \n b]  ==> (ncat-2 a b)
-        bump_trivia(ps)
-        if n_semis == 2
-            if array_order[] === :row_major
-                if had_newline
-                    # In hcat with spaces as separators, `;;` is a line
-                    # continuation character
-                    #v1.7: [a b ;; \n c]  ==>  (hcat a b c)
-                    #v1.7: [a b \n ;; c]  ==>  (ncat-2 (row a b (error-t)) c)
-                    return (2, 0)
-                else
-                    # Can't mix spaces and multiple ;;
-                    #v1.7:  [a b ;; c]  ==>  (ncat-2 (row a b (error-t)) c)
-                    emit(ps, mark, K"error", TRIVIA_FLAG, error=sep_mismatch_err)
-                end
-            else
-                array_order[] = :column_major
-            end
-        end
-        return (n_semis, -n_semis)
-    end
-    t = peek_token(ps)
-    k = kind(t)
-    if k == K"NewlineWs"
-        bump_trivia(ps)
-        if peek(ps) == K"]"
-            # Linebreaks not significant before closing `]`
-            # [a b\n\n]  ==>  (hcat a b)
-            return (typemin(Int), typemin(Int))
-        else
-            # Treat a linebreak prior to a value as a semicolon (ie, separator
-            # for the first dimension) if no previous semicolons observed
-            # [a \n b]  ==> (vcat a b)
-            return (1, -1)
-        end
-    elseif k == K","
-        # Treat `,` as semicolon for the purposes of recovery
-        # [a; b, c] ==> (vcat a b (error-t) c)
-        bump(ps, TRIVIA_FLAG, error="unexpected comma in array expression")
-        return (1, -1)
-    else
-        if preceding_whitespace(t) && !is_closing_token(ps, k)
-            if array_order[] === :column_major
-                # Can't mix multiple ;'s and spaces
-                #v1.7:  [a ;; b c]  ==>  (ncat-2 a (row b (error-t) c))
-                bump_trivia(ps, TRIVIA_FLAG, error=sep_mismatch_err)
-            else
-                array_order[] = :row_major
-            end
-            return (2, 0)
-        else
-            # Something else; use typemin to exit array parsing
-            return (typemin(Int), typemin(Int))
-        end
-    end
-end
 
 # seqju array literals (syntax spec item 2). A value-position `[...]` builds an
 # `Array`; delimiters express shape with no whitespace-significance and no
@@ -3308,61 +3115,21 @@ end
 # Parse array concatenation/construction/indexing syntax inside of `[]` or `{}`.
 # The opening bracket has been consumed.
 #
-# `is_literal` selects the seqju value-position array-literal grammar (above);
-# otherwise the legacy comma-list/cat grammar is used for indexing (`a[...]`),
-# type application (`T{...}`), and recovery.
+# seqju uses one whitespace-insensitive grammar inside every bracket (syntax
+# spec item 2): value-position `[...]` array literals, indexing `a[...]`
+# (remapped to `ref` by the caller), and brace-cat `{...}` (remapped to
+# `braces`). Type application `T{...}` has its own path (parse_brackets) and
+# does not come here. Returns the `array`/`comprehension` kind for the caller to
+# remap and emit.
 #
 # flisp: parse-cat
-function parse_cat(ps::ParseState, closer, end_is_symbol, is_literal=false)
+function parse_cat(ps::ParseState, closer, end_is_symbol=false)
     ps = ParseState(ps, range_colon_enabled=true,
-                    space_sensitive=!is_literal,
+                    space_sensitive=false,
                     where_enabled=true,
-                    whitespace_newline=is_literal,
+                    whitespace_newline=true,
                     for_generator=true)
-    if is_literal
-        return parse_array_literal(ps, closer)
-    end
-    k = peek(ps, skip_newlines=true)
-    mark = position(ps)
-    if k == closer
-        # []  ==>  (vect)
-        ckind, cflags = parse_vect(ps, closer, false)
-        return (ckind, cflags, 0)
-    elseif k == K";"
-        #v1.8: [;]           ==>  (ncat-1)
-        #v1.8: [;;]          ==>  (ncat-2)
-        #v1.8: [\n  ;; \n ]  ==>  (ncat-2)
-        #v1.7: [;;]          ==>  (ncat-2 (error))
-        bump_trivia(ps)
-        dim, _ = parse_array_separator(ps, Ref(:unknown))
-        min_supported_version(v"1.8", ps, mark, "empty multidimensional array syntax")
-        bump_closing_token(ps, closer)
-        return (K"ncat", EMPTY_FLAGS, dim)
-    end
-    parse_eq_star(ps)
-    k = peek(ps, skip_newlines=true)
-    if k == K"," || (is_closing_token(ps, k) && k != K";")
-        prefix_trailing_comma = k == K","
-        if prefix_trailing_comma
-            # [x,]  ==>  (vect x)
-            bump(ps, TRIVIA_FLAG; skip_newlines = true)
-        end
-        # [x]      ==>  (vect x)
-        # [x \n ]  ==>  (vect x)
-        # [x       ==>  (vect x (error-t))
-        ckind, cflags = parse_vect(ps, closer, prefix_trailing_comma)
-        return (ckind, cflags, 0)
-    elseif k == K"for"
-        # [x for a in as]  ==>  (comprehension (generator x (iteration (in a as))))
-        # [x \n\n for a in as]  ==>  (comprehension (generator x (iteration (in a as))))
-        ckind, cflags = parse_comprehension(ps, mark, closer)
-        return (ckind, cflags, 0)
-    else
-        # [x y]  ==>  (hcat x y)
-        # and other forms; See parse_array.
-        ckind, dim = parse_array(ps, mark, closer, end_is_symbol)
-        return (ckind, EMPTY_FLAGS, dim)
-    end
+    return parse_array_literal(ps, closer)
 end
 
 function check_ncat_compat(ps, mark, k)
@@ -3761,19 +3528,6 @@ function parse_string(ps::ParseState, raw::Bool)
     emit(ps, mark, string_kind, str_flags)
 end
 
-function emit_braces(ps, mark, ckind, cflags, dim=0)
-    if ckind == K"hcat"
-        # {x y}  ==>  (bracescat (row x y))
-        emit(ps, mark, K"row", cflags & ~TRAILING_COMMA_FLAG)
-    elseif ckind == K"ncat"
-        # {x ;;; y}  ==>  (bracescat (nrow-3 x y))
-        emit(ps, mark, K"nrow", set_numeric_flags(dim))
-    end
-    check_ncat_compat(ps, mark, ckind)
-    outk = ckind in KSet"vect comprehension" ? K"braces" : K"bracescat"
-    delim_flags = outk == K"braces" ? (cflags & TRAILING_COMMA_FLAG) : EMPTY_FLAGS
-    emit(ps, mark, outk, delim_flags)
-end
 
 # parse numbers, identifiers, parenthesized expressions, lists, vectors, etc.
 #
@@ -3971,12 +3725,14 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
         parse_paren(ps, check_identifiers, has_unary_prefix)
     elseif leading_kind == K"[" # seqju array literal (value position)
         bump(ps, TRIVIA_FLAG)
-        ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol, true)
+        ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol)
         emit(ps, mark, ckind, cflags | set_numeric_flags(dim))
-    elseif leading_kind == K"{" # cat expression
+    elseif leading_kind == K"{" # seqju brace-cat (reserved; not lowered outside types)
         bump(ps, TRIVIA_FLAG)
         ckind, cflags, dim = parse_cat(ps, K"}", ps.end_symbol)
-        emit_braces(ps, mark, ckind, cflags, dim)
+        # `{...}` shares the array-literal grammar but is its own (un-lowered)
+        # node; a comprehension keeps its kind, everything else becomes `braces`.
+        emit(ps, mark, ckind == K"comprehension" ? K"comprehension" : K"braces")
     elseif leading_kind == K"@" # macro call
         # Macro names can be keywords
         # @end x  ==> (macrocall (macro_name end) x)
