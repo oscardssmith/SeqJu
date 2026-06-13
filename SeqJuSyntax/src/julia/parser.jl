@@ -1424,25 +1424,21 @@ function parse_decl_with_initial_ex(ps::ParseState, mark)
         emit(ps, mark, K"::", INFIX_FLAG)
     end
     if peek(ps) == K"->"
+        # seqju: `->` is the unified function-definition operator (syntax spec
+        # item 1). `name(params) -> body` (named), `(params) -> body` (anon),
+        # `name(params)::Ret -> body` (return type). The signature is kept as-is
+        # for these; a bare param becomes a 1-element param list.
         kb = peek_behind(ps).kind
-        if kb == K"tuple"
-            # (x,y) -> z
-            # (x) -> y
-            # (x; a=1) -> y
-        elseif kb == K"where"
-            # `where` and `->` have the "wrong" precedence when writing anon functions.
-            # So ignore this case to allow use of grouping brackets with `where`.
-            # This needs to worked around in lowering :-(
-            # (x where T) -> y  ==>  (-> (x where T) y)
+        if kb in KSet"tuple where call ::"
+            # (x,y) -> z ; f(x) -> y ; f(x)::T -> y ; (x where T) -> y
         else
-            # x -> y    ==>  (-> (tuple x) y)
-            # a::b->c   ==>  (-> (tuple (::-i a b)) c)
+            # x -> y    ==>  (function (tuple x) y)
             emit(ps, mark, K"tuple")
         end
         bump(ps, TRIVIA_FLAG)
         # -> is unusual: it binds tightly on the left and loosely on the right.
         parse_eq_star(ps)
-        emit(ps, mark, K"->")
+        emit(ps, mark, K"function")
     end
 end
 
